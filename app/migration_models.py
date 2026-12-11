@@ -22,6 +22,8 @@ class Migration(Base):
     want_tgz: Mapped[bool] = mapped_column(Boolean)
     want_pst: Mapped[bool] = mapped_column(Boolean)
     status: Mapped[str] = mapped_column(String(40), default='QUEUED', index=True)
+    phase: Mapped[str] = mapped_column(String(16), default='DOWNLOAD', server_default='DOWNLOAD')
+    download_ready_at: Mapped[object | None] = mapped_column(DateTime(timezone=True))
     stage: Mapped[str] = mapped_column(Text, default='Ожидает запуска')
     error: Mapped[str | None] = mapped_column(Text)
     cancel: Mapped[bool] = mapped_column(Boolean, default=False)

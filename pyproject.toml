@@ -1,6 +1,6 @@
 [project]
 name = "zimbra-pst-archiver"
-version = "0.2.0"
+version = "0.3.1"
 requires-python = ">=3.11"
 dependencies = [
   "fastapi==0.116.1", "uvicorn[standard]==0.35.0", "sqlalchemy==2.0.43",

@@ -84,6 +84,8 @@ def imap_server():
                     requested = command.split(b' ')[2]
                     uids = [int(x) for x in requested.split(b',')]
                     partial = re.search(br'BODY.PEEK\[\]<([0-9]+)\.([0-9]+)>', command)
+                    if not partial and (len(uids) > getattr(state, 'max_batch', 1000) or getattr(state, 'bad_uid', None) in uids):
+                        self.send(tag + b' NO [SERVERBUG] metadata refused'); continue
                     for seq, uid in enumerate(uids, 1):
                         data = state.messages[folder][uid]
                         if partial:
@@ -129,7 +131,7 @@ def test_wire_download_resume_tgz_and_rescan(db, tmp_path, imap_server):
     state, factory = imap_server
     job = new_job(db, tmp_path)
     state.fail = True
-    with pytest.raises(IMAPClient.AbortError): runner.process(db, job, factory)
+    with pytest.raises(imap_source.SourceChanged, match='UID: 21'): runner.process(db, job, factory)
     first_reads = len([r for r in state.reads if r[1] == 11])
     assert first_reads == 2  # 1 MiB chunks, not the entire message in memory
     runner.process(db, job, factory)
@@ -259,6 +261,11 @@ def test_api_csv_239_idempotency_secret_and_additive_schema(db, tmp_path):
         url='/api/migrations/import?host=imap.example.com&port=993&tls=ssl&storage=nas&tgz=1&pst=0&batch=12345678-1234-4234-8234-123456789abc'
         assert client.post(url, content=csvdata).status_code == 403
         headers={'X-CSRF-Token':token}
+        assert client.post('/api/migrations/parallelism', json={'downloads': 20}).status_code == 403
+        for invalid in (0, 21, 2.5, True, '20'):
+            assert client.post('/api/migrations/parallelism', json={'downloads': invalid}, headers=headers).status_code == 400
+        assert client.post('/api/migrations/parallelism', json={'downloads': 20}, headers=headers).json() == {'downloads': 20}
+        assert db.get(Setting, 'imap_parallel_downloads').value == '20'
         preview=client.post(url+'&preview=1',content=csvdata,headers=headers)
         assert preview.json()['count']==239
         assert db.scalar(select(func.count()).select_from(Migration))==0
@@ -275,7 +282,7 @@ def test_api_csv_239_idempotency_secret_and_additive_schema(db, tmp_path):
     finally: app.dependency_overrides.clear()
 
 
-def test_additive_sql_matches_models_and_keeps_ssh_history(tmp_path):
+def test_additive_sql_matches_models_and_keeps_ssh_history(tmp_path, monkeypatch):
     engine = create_engine('sqlite:///' + str(tmp_path/'upgrade.sqlite'))
     from app.models import User, JobEvent
     Base.metadata.create_all(engine, tables=[User.__table__, Setting.__table__, Job.__table__, JobEvent.__table__])
@@ -284,8 +291,51 @@ def test_additive_sql_matches_models_and_keeps_ssh_history(tmp_path):
     sql = Path('migrations/002_imap.sql').read_text()
     raw = engine.raw_connection()
     raw.executescript(sql); raw.executescript(sql); raw.close()
-    Base.metadata.create_all(engine)
+    with engine.begin() as connection:
+        connection.exec_driver_sql("""INSERT INTO imap_migrations
+            (id,batch,account,target,secret,host,port,tls,storage,use_nas,want_tgz,want_pst,
+             status,stage,cancel,scanned,scan_generation,export_generation,total,downloaded,
+             total_bytes,downloaded_bytes,tgz_status,pst_status,retries,created_at)
+            VALUES ('old','old','old@example.com','old@example.com','encrypted','localhost',993,
+             'ssl','/data/nas',1,1,0,'DOWNLOADING','loading',0,1,1,1,2,1,
+             330712481792,1024,'PENDING','NOT_SELECTED',0,'2026-09-10 00:00:00')""")
+        connection.exec_driver_sql("""INSERT INTO imap_messages
+            (migration_id,folder_key,folder,target_folder,validity,uid,received_at,size,
+             flags,generation,sha256,relative_path)
+            VALUES ('old','inbox','INBOX','Inbox',7,11,0,1024,'[]',1,'checksum','inbox/7/11.eml')""")
+    from app import db as database
+    monkeypatch.setattr(database, 'engine', engine)
+    database.initialize_schema()
+    database.initialize_schema()
     with Session(engine) as db:
         assert db.scalar(select(Job.account)) == 'existing@example.com'
-        assert list(db.scalars(select(Migration))) == []
+        old = db.get(Migration, 'old')
+        assert old.phase == 'DOWNLOAD' and old.downloaded == 1 and old.total_bytes == 330712481792
+        assert db.scalar(select(MigrationMessage.sha256)) == 'checksum'
+        runner.recover(db)
+        assert old.status == 'QUEUED' and old.scanned
     engine.dispose()
+
+
+def test_download_phase_then_offline_package(db, tmp_path, imap_server):
+    state, factory = imap_server
+    job = new_job(db, tmp_path)
+    runner.process(db, job, factory, phase='DOWNLOAD')
+    assert job.status == 'DOWNLOADED' and job.phase == 'PACKAGE'
+    ready_at = job.download_ready_at
+    assert ready_at and job.tgz_path is None and job.downloaded == 2
+    reads = len(state.reads)
+    job.status = 'VERIFYING'; db.commit(); runner.recover(db)
+    assert job.phase == 'PACKAGE' and job.download_ready_at == ready_at
+    def offline(*args): raise AssertionError('Packaging must not connect to IMAP')
+    runner.process(db, job, offline, phase='PACKAGE')
+    assert job.status == 'COMPLETED' and len(state.reads) == reads
+
+
+def test_shared_space_reservation(tmp_path, monkeypatch):
+    monkeypatch.setattr(runner.shutil, 'disk_usage', lambda path: SimpleNamespace(free=100))
+    with runner.reserve_space(tmp_path, 60, 10):
+        with pytest.raises(runner.NeedSpace):
+            with runner.reserve_space(tmp_path, 40, 10): pass
+    with runner.reserve_space(tmp_path, 90, 10): pass
+    assert not runner._space_reserved

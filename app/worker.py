@@ -128,6 +128,19 @@ def cleanup(db):
         db.add(JobEvent(job_id=job.id,status="EXPIRED",message="Artifact retention expired"))
     db.commit()
 
+def legacy_step():
+    with SessionLocal() as db:
+        job = claim(db)
+        if job:
+            try: process(db, job)
+            except ConverterUnavailable as e:
+                job.error = str(e); transition(db, job, JobStatus.FAILED, str(e), job.progress)
+            except Exception as e:
+                job.error = f'{type(e).__name__}: {e}'
+                db.add(JobEvent(job_id=job.id, status='FAILED', message=job.error))
+                job.status = JobStatus.FAILED; db.commit()
+
+
 def main():
     if env.database_url.startswith("sqlite:////"):
         os.makedirs(os.path.dirname(env.database_url.removeprefix("sqlite:///")),exist_ok=True)
@@ -143,18 +156,17 @@ def main():
         fcntl.flock(worker_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     with SessionLocal() as db:
         migration_runner.recover(db)
+    from .migration_scheduler import Scheduler
+    scheduler = Scheduler(SessionLocal, legacy_step)
+    last_cleanup = 0
     while True:
-        with SessionLocal() as db:
-            try:
-                migration_runner.tick(db)
-                cleanup(db); job=claim(db)
-                if job:
-                    try: process(db,job)
-                    except ConverterUnavailable as e:
-                        job.error=str(e); transition(db,job,JobStatus.FAILED,str(e),job.progress)
-                    except Exception as e:
-                        job.error=f"{type(e).__name__}: {e}"; db.add(JobEvent(job_id=job.id,status="FAILED",message=job.error)); job.status=JobStatus.FAILED; db.commit()
-            except Exception: traceback.print_exc()
-        time.sleep(5)
+        try:
+            scheduler.step()
+            if time.monotonic() - last_cleanup > 30:
+                with SessionLocal() as db:
+                    cleanup(db); migration_runner.cleanup(db)
+                last_cleanup = time.monotonic()
+        except Exception: traceback.print_exc()
+        time.sleep(1)
 
 if __name__=="__main__": main()

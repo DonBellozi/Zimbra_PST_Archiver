@@ -6,11 +6,22 @@
         return (c === 'x' ? n : (n & 3) | 8).toString(16);
     });
     let rows = [], previewed = null;
-    const names = {QUEUED:'В очереди', SCANNING:'Оценка ящика', DOWNLOADING:'Загрузка',
+    const names = {QUEUED:'В очереди', SCANNING:'Оценка ящика', DOWNLOADING:'Загрузка', DOWNLOADED:'Ожидает формирования',
         BUILDING_TGZ:'Сборка TGZ', CONVERTING:'Создание PST', VERIFYING:'Проверка',
         COMPLETED:'Готово', EMPTY:'Пустой ящик', FAILED:'Ошибка', CANCELLED:'Отменено',
         WAITING_FOR_SPACE:'Ожидает места', WAITING_FOR_SOURCE:'Ожидает IMAP', WAITING_FOR_STORAGE:'Ожидает хранилище', EXPIRED:'Файлы удалены'};
     const active = new Set(['SCANNING','DOWNLOADING','BUILDING_TGZ','CONVERTING','VERIFYING']);
+    $('imap-parallelism').onsubmit = async event => {
+        event.preventDefault();
+        try {
+            const response = await fetch('/api/migrations/parallelism', {method:'POST',
+                headers:{'Content-Type':'application/json', 'X-CSRF-Token':csrf},
+                body:JSON.stringify({downloads:Number($('imap-download-slots').value)})});
+            const result = await response.json();
+            if (!response.ok) throw Error(result.detail || 'Не удалось сохранить');
+            $('imap-parallelism-result').textContent = `Лимит загрузок: ${result.downloads}. Применяется без перезапуска; текущие загрузки не прерываются. Формирование файлов — по одному ящику.`;
+        } catch(e) { $('imap-parallelism-result').textContent = e.message; }
+    };
     $('imap-csv').onchange = () => { previewed = null; $('imap-submit').disabled = true; };
     async function upload(preview) {
         const file = $('imap-csv').files[0];
@@ -43,7 +54,7 @@
     function render() {
         const query = $('migration-search').value.toLowerCase();
         const filtered = rows.filter(j => (j.account+' '+j.target+' '+j.status).toLowerCase().includes(query));
-        $('migration-summary').textContent = `Показано ${filtered.length} из ${rows.length}. Готово: ${rows.filter(j=>j.status==='COMPLETED').length}`;
+        $('migration-summary').textContent = `Показано ${filtered.length} из ${rows.length}. Загружаются: ${rows.filter(j=>['SCANNING','DOWNLOADING'].includes(j.status)).length}. Ожидают формирования: ${rows.filter(j=>j.status==='DOWNLOADED').length}. Готово: ${rows.filter(j=>j.status==='COMPLETED').length}`;
         const body = $('migration-jobs'); body.replaceChildren();
         for (const job of filtered) {
             const row = document.createElement('tr');

@@ -9,6 +9,8 @@ import ssl
 import subprocess
 import tempfile
 import time
+import threading
+from contextlib import contextmanager
 from datetime import timedelta
 from pathlib import Path
 from sqlalchemy import select, or_, update
@@ -28,6 +30,29 @@ GB = 1024**3
 class Cancelled(Exception): pass
 class NeedSpace(Exception): pass
 class StorageMissing(Exception): pass
+
+_space_lock = threading.Lock()
+_space_reserved = {}
+
+
+@contextmanager
+def reserve_space(path, amount, reserve):
+    """Conservative in-process reservations shared by readers and the writer.
+
+    st_dev groups different task directories on the same filesystem. Reservations
+    are released even on failure; OS free-space checks still handle other users.
+    """
+    device = Path(path).stat().st_dev
+    with _space_lock:
+        pending = _space_reserved.get(device, 0)
+        free_space(path, amount + pending, reserve)
+        _space_reserved[device] = pending + amount
+    try:
+        yield
+    finally:
+        with _space_lock:
+            _space_reserved[device] -= amount
+            if not _space_reserved[device]: del _space_reserved[device]
 
 
 def storage_root(job):
@@ -110,7 +135,7 @@ def convert_pst(command, tgz, output, account, checkpoint, temp_root):
     verify_pst(output)
 
 
-def process(db, job, connector=imap_source.connect):
+def process(db, job, connector=imap_source.connect, phase=None):
     cfg = get_all(db, secrets=True)
     reserve = int(float(cfg['min_free_gb']) * GB)
     base = storage_root(job)
@@ -134,6 +159,8 @@ def process(db, job, connector=imap_source.connect):
 
     # A successful completed scan and saved messages can be packaged offline.
     missing = db.scalar(message_query(job).where(MigrationMessage.sha256.is_(None)).limit(1))
+    if phase == 'PACKAGE' and (not job.scanned or missing is not None):
+        raise imap_source.SourceChanged('Исходники требуют повторной загрузки')
     if not job.scanned or missing is not None:
         if not job.secret: raise imap_source.AuthenticationError('Пароль удалён. Создайте новый запуск с CSV.')
         state('SCANNING', 'Подключение к IMAP')
@@ -156,18 +183,26 @@ def process(db, job, connector=imap_source.connect):
                 if not valid:
                     pair = row.folder, row.validity
                     if selected != pair:
-                        response = client.select_folder(row.folder, readonly=True)
+                        response = imap_source.select_folder(client, row.folder)
                         if int(response[b'UIDVALIDITY']) != row.validity:
                             raise imap_source.SourceChanged('UIDVALIDITY изменился; необходимо перечитать список.')
                         selected = pair
                     free_space(base, row.size, reserve)
                     target.parent.mkdir(parents=True, exist_ok=True)
                     partial = target.with_suffix('.eml.part')
-                    row.sha256 = imap_source.download_message(client, row, partial, checkpoint)
-                    os.replace(partial, target)
+                    with reserve_space(base, row.size, reserve):
+                        row.sha256 = imap_source.download_message(client, row, partial, checkpoint)
+                        os.replace(partial, target)
                     db.commit()  # checkpoint only after the file is durable
                 job.downloaded += 1; job.downloaded_bytes += row.size
             db.commit()
+    if job.phase != 'PACKAGE':
+        job.phase = 'PACKAGE'; job.download_ready_at = now()
+    if phase == 'DOWNLOAD':
+        checkpoint('Загрузка завершена')
+        job.status = 'DOWNLOADED'; job.stage = 'Скачано; ожидает формирования TGZ/PST'
+        job.error = None; job.next_try = None; db.commit()
+        return
     # Revalidate each stored message while writing the manifest. A damaged file
     # must be downloaded again, never accepted merely because its size matches.
     state('VERIFYING', 'Проверка исходников')
@@ -210,7 +245,10 @@ def process(db, job, connector=imap_source.connect):
         free_space(base, int(job.total_bytes * 1.02) + 1024**2, reserve)
         partial = tgz.with_suffix('.tgz.part')
         partial.unlink(missing_ok=True)
-        count = build_tgz(sources, records(), partial)
+        # Tar headers/padding can dominate for many small messages.
+        estimate = int(job.total_bytes * 1.02) + job.total * 4096 + 1024**2
+        with reserve_space(base, estimate, reserve):
+            count = build_tgz(sources, records(), partial)
         if count != job.total: raise RuntimeError('Message count mismatch')
         job.tgz_sha256 = sha256(partial, checkpoint)
         os.replace(partial, tgz)
@@ -230,7 +268,7 @@ def process(db, job, connector=imap_source.connect):
             free_space(local, int(job.total_bytes * max(4.0, float(cfg['space_factor']))) + GB, reserve)
             output.unlink(missing_ok=True)
             try:
-                with tempfile.TemporaryDirectory(prefix='convert-', dir=local) as temp:
+                with reserve_space(local, int(job.total_bytes * max(4.0, float(cfg['space_factor']))) + GB, reserve), tempfile.TemporaryDirectory(prefix='convert-', dir=local) as temp:
                     convert_pst(cfg['converter_command'], tgz, output, job.target, checkpoint, Path(temp))
                 atomic_json(ready_file, {'generation': job.export_generation, 'sha256': sha256(output, checkpoint)})
             except (Cancelled, NeedSpace, OSError): raise
@@ -240,7 +278,8 @@ def process(db, job, connector=imap_source.connect):
         state('VERIFYING', 'Копирование PST на хранилище')
         free_space(base, output.stat().st_size, reserve)
         final = exports / (filename + '.pst')
-        job.pst_sha256 = publish(output, final, checkpoint)
+        with reserve_space(base, output.stat().st_size, reserve):
+            job.pst_sha256 = publish(output, final, checkpoint)
         job.pst_path = str(final); job.pst_status = 'READY'; job.pst_expires = now() + timedelta(days=14)
         artifact = db.get(MigrationArtifact, str(final)) or MigrationArtifact(path=str(final), migration_id=job.id)
         artifact.expires_at = job.pst_expires
@@ -285,8 +324,13 @@ def tick(db):
     if not claimed.rowcount:
         db.rollback(); return False
     job.status = 'SCANNING'; job.error = None; db.commit()
+    return run_claimed(db, job)
+
+
+def run_claimed(db, job, phase=None):
     try:
-        process(db, job)
+        if phase is None: process(db, job)
+        else: process(db, job, phase=phase)
     except Cancelled:
         job.status = 'CANCELLED'; job.stage = 'Отменено; исходники сохранены'
     except NeedSpace:
@@ -297,10 +341,11 @@ def tick(db):
         job.status = 'FAILED'; job.error = 'Проверка TLS-сертификата IMAP не пройдена'
     except imap_source.AuthenticationError as exc:
         job.status = 'FAILED'; job.error = str(exc)
-    except (imap_source.SourceChanged, IMAPClient.AbortError, ConnectionError, TimeoutError):
+    except (imap_source.SourceChanged, IMAPClient.AbortError, ConnectionError, TimeoutError) as exc:
         job.scanned = False; job.retries += 1
+        job.phase = 'DOWNLOAD'; job.download_ready_at = None
         job.status = 'WAITING_FOR_SOURCE' if job.retries <= 8 else 'FAILED'
-        job.error = 'Источник изменился или соединение прервано. Исходники сохранены.'
+        job.error = str(exc) if isinstance(exc, imap_source.SourceChanged) else 'Источник изменился или соединение прервано. Исходники сохранены.'
     except imap_source.SourceError as exc:
         job.status = 'FAILED'; job.error = str(exc)
     except IMAPClient.Error:

@@ -132,6 +132,18 @@ def make_router(guard, templates):
         jobs = db.scalars(select(Migration).order_by(Migration.created_at.desc())).all()
         return [public(j) for j in jobs if q.casefold() in (j.account + ' ' + j.target + ' ' + j.status).casefold()]
 
+    @router.post('/api/migrations/parallelism')
+    async def parallelism(request: Request, db: Session = Depends(db_session)):
+        csrf(request, request.headers.get('x-csrf-token'))
+        try:
+            value = (await request.json())['downloads']
+            if type(value) is not int or not 1 <= value <= 20: raise ValueError()
+        except (ValueError, KeyError, TypeError):
+            raise HTTPException(400, 'Число одновременных загрузок: от 1 до 20') from None
+        from .settings import save
+        save(db, {'imap_parallel_downloads': str(value)})
+        return {'downloads': value}
+
     @router.post('/api/migrations/{job_id}/{action}')
     def action(job_id: str, action: str, request: Request, db: Session = Depends(db_session)):
         csrf(request, request.headers.get('x-csrf-token'))
@@ -149,6 +161,7 @@ def make_router(guard, templates):
         elif action == 'rescan':
             if not job.secret: raise HTTPException(400, 'Пароль удалён; создайте новый запуск')
             job.scanned = False; job.cancel = False; job.error = None; job.status = 'QUEUED'
+            job.phase = 'DOWNLOAD'; job.download_ready_at = None
             job.export_generation += 1; job.next_try = None; job.retries = 0
             job.tgz_path = job.pst_path = job.tgz_sha256 = job.pst_sha256 = None
             job.tgz_status = 'PENDING' if job.want_tgz else 'NOT_SELECTED'
