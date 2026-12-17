@@ -150,13 +150,14 @@ def scan(db, job, client, checkpoint):
         uids = imap_call(client, 'UID SEARCH ALL', folder, [], lambda: client.search(['ALL']))
         summary.append({'source': folder, 'target': target, 'messages': len(uids), 'uidvalidity': validity})
         for items in metadata_batches(client, folder, uids, checkpoint):
+            existing = {row.uid: row for row in db.scalars(select(MigrationMessage).where(
+                MigrationMessage.migration_id == job.id, MigrationMessage.folder_key == key,
+                MigrationMessage.validity == validity, MigrationMessage.uid.in_(list(items))))}
             for uid, data in items.items():
                 stamp = data[b'INTERNALDATE']
                 if stamp is None or stamp.tzinfo is None:
                     raise SourceError(f'IMAP UID FETCH; папка: {folder}; UID: {uid}; нет даты получения с часовым поясом.')
-                row = db.scalar(select(MigrationMessage).where(
-                    MigrationMessage.migration_id == job.id, MigrationMessage.folder_key == key,
-                    MigrationMessage.validity == validity, MigrationMessage.uid == uid))
+                row = existing.get(uid)
                 if row is None:
                     row = MigrationMessage(migration_id=job.id, folder_key=key, folder=folder,
                         target_folder=target, validity=validity, uid=uid,
@@ -172,29 +173,55 @@ def scan(db, job, client, checkpoint):
             db.commit()
     job.total, job.total_bytes = db.execute(select(func.count(), func.coalesce(func.sum(MigrationMessage.size), 0)).where(
         MigrationMessage.migration_id == job.id, MigrationMessage.generation == generation)).one()
+    job.total_bytes = int(job.total_bytes)
     job.scanned = True
     db.commit()
     return summary
 
 
 def download_message(client, row, destination, checkpoint):
-    """Fetch in 1 MiB ranges to bound memory, including large attachments."""
+    """Fetch in adaptive 1–8 MiB ranges to bound memory, including large attachments."""
     digest = hashlib.sha256()
+    # Each partial belongs to one folder, UIDVALIDITY and UID. r11 partials
+    # lack a marker and are deliberately restarted.
+    marker = destination.with_suffix('.resume')
+    identity = f'{row.validity}:{row.uid}:{row.size}'
+    resume = (marker.is_file() and marker.read_text() == identity and destination.is_file()
+              and destination.stat().st_size <= row.size)
     offset = 0
-    with destination.open('wb') as stream:
+    if resume:
+        with destination.open('rb') as previous:
+            while chunk := previous.read(1024**2):
+                digest.update(chunk)
+                offset += len(chunk)
+    else:
+        with destination.open('wb'):
+            pass
+        marker.write_text(identity)
+    block = 1024**2
+    with destination.open('ab') as stream:
         while offset < row.size:
             checkpoint(f'Загрузка: {row.folder}; UID: {row.uid}; смещение: {offset}')
-            length = min(1024*1024, row.size-offset)
+            length = min(block, row.size-offset)
             field = f'BODY.PEEK[]<{offset}.{length}>'
-            response = imap_call(client, 'UID FETCH ' + field, row.folder, [row.uid],
-                lambda: client.fetch([row.uid], [field]))
+            try:
+                response = imap_call(client, 'UID FETCH ' + field, row.folder, [row.uid],
+                    lambda: client.fetch([row.uid], [field]))
+            except ReadError:
+                if block <= 1024**2: raise
+                block //= 2
+                continue
             data = response.get(row.uid, {}).get(f'BODY[]<{offset}>'.encode())
             if not isinstance(data, bytes) or len(data) != length:
                 raise SourceChanged(f'IMAP UID FETCH; папка: {row.folder}; UID: {row.uid}; смещение: {offset}; неполное письмо.')
             stream.write(data)
             digest.update(data)
             offset += len(data)
+            block = min(8*1024**2, block*2)
+            if hasattr(checkpoint, 'advance'):
+                checkpoint.advance(offset, len(data))
         stream.flush()
         import os
         os.fsync(stream.fileno())
+    marker.unlink(missing_ok=True)
     return digest.hexdigest()

@@ -52,5 +52,8 @@ class ZimbraClient:
     def free_bytes(self,path):
         output=self.run(f"LC_ALL=C df -Pk {shlex.quote(path)}")
         return parse_df_free(output)
-    def download(self,remote,local): self.client.open_sftp().get(remote,local)
+    def download(self,remote,local,callback=None):
+        with self.client.open_sftp() as sftp:
+            sftp.get_channel().settimeout(120)
+            sftp.get(remote,local,callback=callback,max_concurrent_prefetch_requests=32)
     def remove(self,remote): self.run(f"rm -f -- {shlex.quote(remote)}")

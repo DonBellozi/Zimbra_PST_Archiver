@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session
 from .db import db_session
 from .config import env
 from .models import Setting, now
-from .settings import get_all
+from .settings import get_all, MAX_DOWNLOADS
 from .security import encrypt
 from .migration_models import Migration, MigrationMessage, MigrationArtifact
 from .migration_runner import ACTIVE, storage_root, StorageMissing
@@ -58,8 +58,8 @@ def parse_accounts(data):
 
 def public(job):
     keys = ('id', 'account', 'target', 'status', 'stage', 'error', 'total', 'downloaded',
-            'total_bytes', 'downloaded_bytes', 'tgz_status', 'pst_status', 'want_tgz', 'want_pst')
-    return {k: getattr(job, k) for k in keys} | {'has_secret': bool(job.secret)}
+            'total_bytes', 'downloaded_bytes', 'rate', 'partial_bytes', 'tgz_status', 'pst_status', 'want_tgz', 'want_pst')
+    return {k: getattr(job, k) for k in keys} | {'has_secret': bool(job.secret), 'activity': job.activity.isoformat() if job.activity else None}
 
 
 def make_router(guard, templates):
@@ -103,6 +103,8 @@ def make_router(guard, templates):
         try: batch = uuid.UUID(options.get('batch', '')).hex
         except ValueError: raise HTTPException(400, 'Обновите страницу перед загрузкой')
         if db.bind.dialect.name == 'sqlite': db.connection().exec_driver_sql('BEGIN IMMEDIATE')
+        if db.bind.dialect.name == 'postgresql':
+            db.connection().exec_driver_sql('SELECT pg_advisory_xact_lock(808513)')
         previous = list(db.scalars(select(Migration).where(Migration.batch == batch)))
         if previous: return {'count': len(previous), 'ids': [x.id for x in previous]}
         cfg = get_all(db)
@@ -137,9 +139,9 @@ def make_router(guard, templates):
         csrf(request, request.headers.get('x-csrf-token'))
         try:
             value = (await request.json())['downloads']
-            if type(value) is not int or not 1 <= value <= 20: raise ValueError()
+            if type(value) is not int or not 1 <= value <= MAX_DOWNLOADS: raise ValueError()
         except (ValueError, KeyError, TypeError):
-            raise HTTPException(400, 'Число одновременных загрузок: от 1 до 20') from None
+            raise HTTPException(400, 'Число одновременных загрузок от 1 до 5') from None
         from .settings import save
         save(db, {'imap_parallel_downloads': str(value)})
         return {'downloads': value}
@@ -148,7 +150,7 @@ def make_router(guard, templates):
     def action(job_id: str, action: str, request: Request, db: Session = Depends(db_session)):
         csrf(request, request.headers.get('x-csrf-token'))
         if db.bind.dialect.name == 'sqlite': db.connection().exec_driver_sql('BEGIN IMMEDIATE')
-        job = db.get(Migration, job_id)
+        job = db.get(Migration, job_id, with_for_update=True)
         if not job: raise HTTPException(404)
         if action == 'cancel':
             job.cancel = True

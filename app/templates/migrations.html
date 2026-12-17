@@ -5,7 +5,8 @@
 <p>CSV → параллельная загрузка писем → очередь Zimbra TGZ и/или Outlook PST. Кто первым скачался — первым поступает на формирование файлов.</p>
 <section class="card">
 <form id="imap-parallelism" data-csrf="{{csrf}}">
-<label>Одновременных загрузок IMAP (1–20)<input id="imap-download-slots" type="number" min="1" max="20" value="{{cfg.imap_parallel_downloads}}" required></label>
+<label>Сколько ящиков скачивать одновременно
+<select id="imap-download-slots">{% for n in range(1,6) %}<option value="{{n}}" {% if cfg.imap_parallel_downloads|int == n %}selected{% endif %}>{{n}}{% if n==1 %} — по очереди{% endif %}</option>{% endfor %}</select></label>
 <button type="submit">Сохранить</button>
 <p id="imap-parallelism-result" role="status">TGZ/PST формируются по одному ящику, одновременно с загрузкой остальных. Уменьшение лимита не прерывает текущие загрузки.</p>
 </form>
@@ -29,9 +30,9 @@
 <p>Готовые PST удаляются через 14 дней. Исходники и TGZ сохраняются до ручного удаления после проверки миграции.</p>
 <p class="muted">Только почта. TGZ сохраняет папки, даты получения и прочтение. Остальные IMAP-флаги записываются в manifest.jsonl. Пустые папки перечислены в folders.json, но не создаются импортом. PST экспериментальный — проверьте его в Outlook.</p>
 <p class="muted">«Дозагрузить» перечитывает источник и создаёт новый полный экспорт, сохраняя предыдущий. Повторный импорт полного TGZ может создать дубликаты.</p>
-<div class="toolbar"><input id="migration-search" placeholder="Поиск по адресу или статусу"><button id="migration-refresh">Обновить</button></div>
+<div class="toolbar"><select id="migration-filter" aria-label="Состояние задач"><option value="all">Все задачи</option><option value="active">Сейчас в работе</option><option value="queue">В очереди</option><option value="attention">Ошибки и ожидание</option><option value="done">Готовые</option></select><input id="migration-search" placeholder="Поиск по адресу или статусу"><button id="migration-refresh">Обновить</button></div>
 <p id="migration-summary" role="status"></p>
 <div class="tablewrap"><table><thead><tr><th>Ящик</th><th>Состояние</th><th>Письма / размер</th><th>Файлы</th><th>Действия</th></tr></thead><tbody id="migration-jobs"></tbody></table></div>
 </section>
 {% endblock %}
-{% block scripts %}<script src="/static/migrations.js?v=2"></script>{% endblock %}
+{% block scripts %}<script src="/static/migrations.js?v=13"></script>{% endblock %}

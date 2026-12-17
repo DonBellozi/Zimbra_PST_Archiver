@@ -13,6 +13,7 @@ import threading
 from contextlib import contextmanager
 from datetime import timedelta
 from pathlib import Path
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy import select, or_, update
 from imapclient import IMAPClient
 from .migration_models import Migration, MigrationMessage, MigrationArtifact
@@ -88,6 +89,21 @@ def message_query(job):
         MigrationMessage.generation == job.scan_generation).order_by(MigrationMessage.folder_key, MigrationMessage.uid)
 
 
+def message_pages(db, job):
+    # Bound client memory and close the cursor before network or NAS I/O.
+    from sqlalchemy import tuple_
+    last = None
+    while True:
+        query = message_query(job)
+        if last:
+            query = query.where(tuple_(MigrationMessage.folder_key, MigrationMessage.uid) > last)
+        rows = list(db.scalars(query.limit(500)))
+        db.commit()
+        if not rows: return
+        last = rows[-1].folder_key, rows[-1].uid
+        yield from rows
+
+
 def atomic_json(path, content):
     partial = path.with_suffix(path.suffix + '.part')
     with partial.open('w', encoding='utf-8') as stream:
@@ -145,16 +161,31 @@ def process(db, job, connector=imap_source.connect, phase=None):
     local.mkdir(parents=True, exist_ok=True)
     last_commit = [0.0]
 
+    started = time.monotonic()
+    received = 0
+    def advance(offset, length):
+        nonlocal received
+        received += length
+        job.partial_bytes = offset
+        job.rate = int(received / max(.001, time.monotonic()-started))
+
     def checkpoint(stage):
-        db.refresh(job, attribute_names=['cancel'])
-        if job.cancel: raise Cancelled()
         if time.monotonic() - last_commit[0] > 2:
+            with db.no_autoflush:
+                db.refresh(job, attribute_names=['cancel'])
+            if job.cancel: raise Cancelled()
+            job.activity = now()
             free_space(base, 0, reserve)
             if job.status == 'CONVERTING': free_space(local, 0, reserve)
             job.stage = stage; db.commit(); last_commit[0] = time.monotonic()
 
+    checkpoint.advance = advance
+
     def state(status, stage):
         checkpoint(stage)
+        job.activity = now()
+        job.partial_bytes = 0
+        job.rate = None
         job.status = status; job.stage = stage; db.commit()
 
     # A successful completed scan and saved messages can be packaged offline.
@@ -174,9 +205,10 @@ def process(db, job, connector=imap_source.connect, phase=None):
                 summary = imap_source.scan(db, job, client, checkpoint)
                 atomic_json(base / 'folders.json', summary)
             state('DOWNLOADING', 'Скачивание исходных писем')
+            started = time.monotonic()
             job.downloaded = 0; job.downloaded_bytes = 0
             selected = None
-            for row in db.scalars(message_query(job)).yield_per(100):
+            for row in message_pages(db, job):
                 checkpoint('Загрузка: ' + row.folder)
                 target = sources / row.relative_path
                 valid = target.is_file() and target.stat().st_size == row.size and row.sha256
@@ -193,13 +225,19 @@ def process(db, job, connector=imap_source.connect, phase=None):
                     with reserve_space(base, row.size, reserve):
                         row.sha256 = imap_source.download_message(client, row, partial, checkpoint)
                         os.replace(partial, target)
-                    db.commit()  # checkpoint only after the file is durable
                 job.downloaded += 1; job.downloaded_bytes += row.size
+                job.partial_bytes = 0
+                if not valid:
+                    job.activity = now()
+                    db.commit()
             db.commit()
+    if phase == 'DOWNLOAD':
+        last_commit[0] = 0
+        checkpoint('Загрузка завершена')
     if job.phase != 'PACKAGE':
         job.phase = 'PACKAGE'; job.download_ready_at = now()
     if phase == 'DOWNLOAD':
-        checkpoint('Загрузка завершена')
+        job.rate = None
         job.status = 'DOWNLOADED'; job.stage = 'Скачано; ожидает формирования TGZ/PST'
         job.error = None; job.next_try = None; db.commit()
         return
@@ -209,7 +247,7 @@ def process(db, job, connector=imap_source.connect, phase=None):
     manifest = base / 'manifest.jsonl'
     partial_manifest = base / 'manifest.jsonl.part'
     with partial_manifest.open('w', encoding='utf-8') as stream:
-        for row in db.scalars(message_query(job)).yield_per(100):
+        for row in message_pages(db, job):
             path = sources / row.relative_path
             if not path.is_file() or sha256(path, checkpoint) != row.sha256:
                 row.sha256 = None; db.commit()
@@ -296,9 +334,11 @@ def process(db, job, connector=imap_source.connect, phase=None):
     job.error = None; db.commit()
 
 
-def recover(db):
-    for job in db.scalars(select(Migration).where(Migration.status.in_(ACTIVE))):
-        job.status = 'QUEUED'; job.stage = 'Продолжение после перезапуска'
+def recover(db, phase=None):
+    stmt = select(Migration).where(Migration.status.in_(ACTIVE))
+    if phase: stmt = stmt.where(Migration.phase == phase)
+    for job in db.scalars(stmt.with_for_update()):
+        job.status = 'CANCELLED' if job.cancel else 'QUEUED'; job.stage = 'Продолжение после перезапуска'
     db.commit()
 
 
@@ -311,8 +351,7 @@ def cleanup(db):
             if job.pst_path == artifact.path:
                 job.pst_path = None; job.pst_status = 'EXPIRED'
             db.delete(artifact); db.commit()
-        except OSError: continue
-        except StorageMissing: continue
+        except (OSError, StorageMissing): db.rollback()
 
 
 def tick(db):
@@ -331,6 +370,8 @@ def run_claimed(db, job, phase=None):
     try:
         if phase is None: process(db, job)
         else: process(db, job, phase=phase)
+    except SQLAlchemyError:
+        raise
     except Cancelled:
         job.status = 'CANCELLED'; job.stage = 'Отменено; исходники сохранены'
     except NeedSpace:

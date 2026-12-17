@@ -9,13 +9,13 @@ from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 from .config import env
 from .db import Base, engine, db_session, initialize_schema
-from .models import User, Job, JobEvent, JobStatus
+from .models import SSH_BUSY, User, Job, JobEvent, JobStatus
 from .security import pwd
 from .settings import get_all, save
 from .zimbra import ZimbraClient
 from .migration_api import make_router
 
-app=FastAPI(title="Zimbra PST Archiver",version="0.2.0")
+app=FastAPI(title="Zimbra PST Archiver",version="0.4.1")
 app.add_middleware(SessionMiddleware,secret_key=env.app_secret_key or "development-only",https_only=False,same_site="lax")
 app.mount("/static",StaticFiles(directory="app/static"),name="static")
 templates=Jinja2Templates(directory="app/templates")
@@ -118,14 +118,19 @@ async def create_jobs(request:Request,db:Session=Depends(db_session),_=Depends(g
 @app.get("/api/jobs")
 def jobs(q:str="",db:Session=Depends(db_session),_=Depends(guard)):
     stmt=select(Job).order_by(Job.created_at.desc()).limit(200)
-    if q: stmt=stmt.where(or_(Job.account.ilike(f"%{q}%"),Job.status==q))
-    return [{"id":j.id,"account":j.account,"status":j.status,"progress":j.progress,"mailbox_bytes":j.mailbox_bytes,"tgz_bytes":j.tgz_bytes,"pst_bytes":j.pst_bytes,"message_count":j.message_count,"error":j.error} for j in db.scalars(stmt)]
+    if q: stmt=stmt.where(or_(Job.account.ilike(f"%{q}%"),Job.status.in_([v for v in JobStatus if q.upper() in v.value])))
+    return [{"id":j.id,"account":j.account,"status":j.status,"progress":j.progress,"rate":j.rate,"transferred":j.transferred,"activity":j.updated_at,"mailbox_bytes":j.mailbox_bytes,"tgz_bytes":j.tgz_bytes,"pst_bytes":j.pst_bytes,"message_count":j.message_count,"error":j.error} for j in db.scalars(stmt)]
 
 @app.post("/api/jobs/{job_id}/{action}")
 def job_action(job_id:int,action:str,db:Session=Depends(db_session),_=Depends(guard)):
-    job=db.get(Job,job_id)
+    job=db.get(Job,job_id,with_for_update=True)
     if not job: raise HTTPException(404)
-    if action=="cancel": job.cancel_requested=True
+    if action=="cancel":
+        job.cancel_requested=True
+        if job.status not in SSH_BUSY and job.status not in (JobStatus.COMPLETED, JobStatus.EXPIRED):
+            job.status=JobStatus.CANCELLED
+    elif job.status in SSH_BUSY:
+        raise HTTPException(409,"Задача выполняется, дождитесь остановки")
     elif action=="retry": job.status=JobStatus.STORED_ON_NAS if job.nas_tgz else JobStatus.QUEUED; job.cancel_requested=False; job.error=None
     elif action=="delete":
         for p in (job.local_tgz,job.nas_tgz,job.pst_path):

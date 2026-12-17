@@ -1,26 +1,48 @@
+x-app: &app
+  build: .
+  environment:
+    DATABASE_URL: postgresql+psycopg://archiver@postgres/archiver
+    POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set a separate database password}
+    APP_SECRET_KEY: ${APP_SECRET_KEY:?Keep existing Fernet key}
+  volumes:
+    - workdata:/data/work
+    - pstdata:/data/pst
+    - dbdata:/data/db
+    - ${NAS_MOUNT_PATH:-./nas}:/data/nas
+  restart: unless-stopped
+  depends_on:
+    postgres:
+      condition: service_healthy
+
 services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: archiver
+      POSTGRES_USER: archiver
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set a separate database password}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "archiver", "-d", "archiver"]
+      interval: 5s
+      timeout: 4s
+      retries: 20
   web:
-    build: .
-    environment:
-      DATABASE_URL: sqlite:////data/db/archiver.sqlite3
-      APP_SECRET_KEY: ${APP_SECRET_KEY:?Set APP_SECRET_KEY in stack environment}
+    <<: *app
     ports: ["8085:8085"]
-    volumes:
-      - workdata:/data/work
-      - pstdata:/data/pst
-      - dbdata:/data/db
-      - ${NAS_MOUNT_PATH:-./nas}:/data/nas
-    restart: unless-stopped
   worker:
-    build: .
-    command: ["python", "-m", "app.worker"]
-    environment:
-      DATABASE_URL: sqlite:////data/db/archiver.sqlite3
-      APP_SECRET_KEY: ${APP_SECRET_KEY:?Set APP_SECRET_KEY in stack environment}
-    volumes:
-      - workdata:/data/work
-      - pstdata:/data/pst
-      - dbdata:/data/db
-      - ${NAS_MOUNT_PATH:-./nas}:/data/nas
-    restart: unless-stopped
-volumes: {dbdata: {}, workdata: {}, pstdata: {}}
+    <<: *app
+    command: ["python", "-m", "app.worker", "imap"]
+  worker-ssh:
+    <<: *app
+    command: ["python", "-m", "app.worker", "ssh"]
+  worker-converter:
+    <<: *app
+    command: ["python", "-m", "app.worker", "converter"]
+volumes:
+  pgdata: {}
+  dbdata: {}
+  workdata: {}
+  pstdata: {}

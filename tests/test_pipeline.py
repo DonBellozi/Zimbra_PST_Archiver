@@ -94,9 +94,9 @@ def test_twenty_real_imap_downloads_sqlite_and_packaging(sessions, tmp_path, ima
     _, connector = imap_server
     ids = add_jobs(sessions, tmp_path, 20)
     with sessions() as db:
-        db.get(Setting, 'imap_parallel_downloads').value = '20'; db.commit()
+        db.get(Setting, 'imap_parallel_downloads').value = '5'; db.commit()
     original = runner.process
-    barrier = threading.Barrier(20)
+    barrier = threading.Barrier(5)
     def process(db, job, phase):
         if phase == 'DOWNLOAD': barrier.wait(timeout=15)
         return original(db, job, connector, phase=phase)
@@ -112,6 +112,27 @@ def test_twenty_real_imap_downloads_sqlite_and_packaging(sessions, tmp_path, ima
             assert len(jobs) == 20
             assert all(j.downloaded == 2 and Path(j.tgz_path).is_file() for j in jobs)
     finally: scheduler.close()
+
+
+@pytest.mark.parametrize('saved', [None,'10','20','bad','0'])
+def test_default_serial_queue(sessions,tmp_path,monkeypatch,saved):
+    ids = add_jobs(sessions,tmp_path,6)
+    with sessions() as db:
+        row = db.get(Setting,'imap_parallel_downloads')
+        if saved is None: db.delete(row)
+        else: row.value = saved
+        db.commit()
+    gate = threading.Event()
+    scheduler = Scheduler(sessions, downloads_only=True)
+    monkeypatch.setattr(scheduler,'run',lambda *_: gate.wait(5))
+    try:
+        scheduler.step()
+        scheduler.step()
+        with sessions() as db:
+            assert list(db.scalars(select(Migration.id).where(Migration.status=='SCANNING'))) == ids[:1]
+    finally:
+        gate.set()
+        scheduler.close()
 
 
 def test_cancelled_ready_job_not_claimed(sessions, tmp_path):

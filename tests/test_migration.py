@@ -262,10 +262,10 @@ def test_api_csv_239_idempotency_secret_and_additive_schema(db, tmp_path):
         assert client.post(url, content=csvdata).status_code == 403
         headers={'X-CSRF-Token':token}
         assert client.post('/api/migrations/parallelism', json={'downloads': 20}).status_code == 403
-        for invalid in (0, 21, 2.5, True, '20'):
+        for invalid in (0, 6, 20, 21, 2.5, True, '20'):
             assert client.post('/api/migrations/parallelism', json={'downloads': invalid}, headers=headers).status_code == 400
-        assert client.post('/api/migrations/parallelism', json={'downloads': 20}, headers=headers).json() == {'downloads': 20}
-        assert db.get(Setting, 'imap_parallel_downloads').value == '20'
+        assert client.post('/api/migrations/parallelism', json={'downloads': 5}, headers=headers).json() == {'downloads': 5}
+        assert db.get(Setting, 'imap_parallel_downloads').value == '5'
         preview=client.post(url+'&preview=1',content=csvdata,headers=headers)
         assert preview.json()['count']==239
         assert db.scalar(select(func.count()).select_from(Migration))==0

@@ -12,6 +12,11 @@ class JobStatus(str, enum.Enum):
     VERIFYING="VERIFYING"; COMPLETED="COMPLETED"; WAITING_FOR_SPACE="WAITING_FOR_SPACE"
     STORED_ON_NAS="STORED_ON_NAS"; FAILED="FAILED"; CANCELLED="CANCELLED"; EXPIRED="EXPIRED"
 
+    COUNTING="COUNTING"; READY_TO_CONVERT="READY_TO_CONVERT"
+
+SSH_BUSY = {JobStatus.CHECKING_SPACE, JobStatus.PREPARING_TGZ, JobStatus.TGZ_READY,
+            JobStatus.DOWNLOADING, JobStatus.COUNTING, JobStatus.CONVERTING, JobStatus.VERIFYING}
+
 class User(Base):
     __tablename__="users"
     id: Mapped[int]=mapped_column(primary_key=True)
@@ -32,6 +37,8 @@ class Job(Base):
     status: Mapped[JobStatus]=mapped_column(Enum(JobStatus), default=JobStatus.QUEUED, index=True)
     resume_status: Mapped[str|None]=mapped_column(String(40))
     progress: Mapped[int]=mapped_column(Integer, default=0)
+    transferred: Mapped[int | None] = mapped_column(BigInteger)
+    rate: Mapped[int | None] = mapped_column(BigInteger)
     mailbox_bytes: Mapped[int|None]=mapped_column(BigInteger)
     tgz_bytes: Mapped[int|None]=mapped_column(BigInteger)
     pst_bytes: Mapped[int|None]=mapped_column(BigInteger)

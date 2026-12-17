@@ -51,17 +51,35 @@
             batch = ([1e7]+-1e3+-4e3+-8e3+-1e11).replace(/[018]/g, c => (c ^ crypto.getRandomValues(new Uint8Array(1))[0] & 15 >> c / 4).toString(16));
         } catch(e) { $('imap-import-result').textContent = e.message; $('imap-submit').disabled = false; }
     };
+    function group(j) {
+        if (active.has(j.status)) return 'active';
+        if (['QUEUED','DOWNLOADED'].includes(j.status)) return 'queue';
+        if (j.status==='FAILED'||j.status.startsWith('WAITING_')) return 'attention';
+        return j.status==='COMPLETED'?'done':'history';
+    }
     function render() {
         const query = $('migration-search').value.toLowerCase();
-        const filtered = rows.filter(j => (j.account+' '+j.target+' '+j.status).toLowerCase().includes(query));
-        $('migration-summary').textContent = `Показано ${filtered.length} из ${rows.length}. Загружаются: ${rows.filter(j=>['SCANNING','DOWNLOADING'].includes(j.status)).length}. Ожидают формирования: ${rows.filter(j=>j.status==='DOWNLOADED').length}. Готово: ${rows.filter(j=>j.status==='COMPLETED').length}`;
+        const mode = $('migration-filter').value;
+        const rank = {active:0, queue:1, attention:2, done:3, history:4};
+        const filtered = rows.filter(j => (mode==='all'||group(j)===mode) &&
+            [j.account,j.target,j.status,names[j.status]].join(' ').toLowerCase().includes(query))
+            .sort((a,b)=>rank[group(a)]-rank[group(b)]);
+        const count = (...states) => rows.filter(j=>states.includes(j.status)).length;
+        $('migration-summary').textContent = [
+            'Загрузка и оценка '+count('SCANNING','DOWNLOADING'),
+            'Ждут запуска '+count('QUEUED'), 'Ждут сборки '+count('DOWNLOADED'),
+            'Сборка и проверка '+count('BUILDING_TGZ','CONVERTING','VERIFYING'),
+            'Готово '+count('COMPLETED'), 'Ошибки '+count('FAILED'),
+            'Показано '+filtered.length+' из '+rows.length
+        ].join('   ·   ');
         const body = $('migration-jobs'); body.replaceChildren();
         for (const job of filtered) {
             const row = document.createElement('tr');
             const cell = text => { const td=document.createElement('td'); td.textContent=text; row.append(td); return td; };
             cell(job.account + (job.target!==job.account?' → '+job.target:''));
-            cell((names[job.status]||job.status) + '\n' + (job.error||job.stage));
-            cell(`${job.downloaded} / ${job.total}\n${fmt(job.downloaded_bytes)} / ${fmt(job.total_bytes)}`);
+            const detail = job.error || (job.status==='QUEUED'?'':job.stage);
+            cell((names[job.status]||job.status) + (detail?'\n'+detail:''));
+            cell(`${job.downloaded} / ${job.total}\n${fmt(job.downloaded_bytes)} / ${fmt(job.total_bytes)}\n${transferInfo(job,job.downloaded_bytes+(job.partial_bytes||0),job.total_bytes)}`);
             const files = cell('');
             for (const [kind, enabled] of [['tgz',job.want_tgz&&job.tgz_status==='READY'],['pst',job.pst_status==='READY'],['report',true]]) {
                 if (!enabled) continue;
@@ -92,6 +110,7 @@
         } catch(e) { $('migration-summary').textContent=e.message; }
     }
     $('migration-search').oninput=render;
+    $('migration-filter').onchange=render;
     $('migration-refresh').onclick=refresh;
     refresh(); setInterval(refresh,5000);
 })();

@@ -15,8 +15,8 @@ COPY --from=continumail-build /out /opt/continumail
 COPY pyproject.toml ./
 COPY app ./app
 RUN pip install --no-cache-dir .
-COPY . .
-RUN chmod +x /opt/continumail/Mail2Pst.Cli && useradd -r -u 10001 archiver && mkdir -p /data/db /data/work /data/pst /data/nas && chown -R archiver:archiver /data /app && chmod +x /app/docker-entrypoint.sh
+COPY docker-entrypoint.sh ./
+RUN sed -i 's/\r$//' /app/docker-entrypoint.sh && chmod +x /opt/continumail/Mail2Pst.Cli && useradd -r -u 10001 archiver && mkdir -p /data/db /data/work /data/pst /data/nas && chown -R archiver:archiver /data /app && chmod +x /app/docker-entrypoint.sh
 ENTRYPOINT ["/app/docker-entrypoint.sh"]
 EXPOSE 8085
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8085"]
